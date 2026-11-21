@@ -27,6 +27,7 @@ from src.metrics import (
     net_profit_score,
     oracle_score,
 )
+from src.predict import fit_predictor, fit_predictor_from_splits, score_disputes
 
 
 def _make_synthetic_clean_df(n_rows: int = 60, start_idx: int = 1) -> pd.DataFrame:
@@ -441,3 +442,85 @@ def test_real_dataset_cleaning_and_split_invariants() -> None:
     expected_fx = summary["data_audit"]["fx_rates_fit_on_train"]
     for cur, rate in expected_fx.items():
         assert fx.fx_rates_[cur] == pytest.approx(rate, abs=1e-4)
+
+
+def test_inference_unlabeled_future_week_and_unseen_merchant() -> None:
+    """Verify unlabeled inference preserves 1-to-1 rows, repairs amounts, and obeys guardrails."""
+    train_raw = _make_synthetic_clean_df(n_rows=60, start_idx=1)
+    val_raw = _make_synthetic_clean_df(n_rows=20, start_idx=201)
+    predictor = fit_predictor_from_splits(train_raw, val_raw, full_history=False, random_state=42)
+
+    base_row = {
+        "dispute_id": "SYN_FUT_001",
+        "merchant_id": "M99",
+        "psp": "PSP_A",
+        "payment_method": "PayPal",
+        "card_brand": "-",
+        "reason_category": "fraud",
+        "reason_code": "UNAUTHORISED",
+        "currency": "USD",
+        "amount": 120.0,
+        "amount_usd": 120.0,
+        "dispute_week": 26,
+        "dispute_weekday": 1,
+    }
+    unlabeled_raw = pd.DataFrame(
+        [
+            base_row,  # Future week 26, unseen merchant M99
+            base_row.copy(),  # Exact duplicate must stay 1-to-1 in inference
+            {**base_row, "dispute_id": "SYN_FUT_002", "amount": 20.0, "amount_usd": 20.0, "dispute_week": 27},
+            {**base_row, "dispute_id": "SYN_FUT_003", "amount": 30.0, "amount_usd": 30.0, "dispute_week": 29},
+            {**base_row, "dispute_id": "SYN_FUT_004", "amount": np.nan, "amount_usd": np.nan, "dispute_week": 999},
+            {**base_row, "dispute_id": "SYN_FUT_005", "amount": 80.0, "amount_usd": 80000.0, "dispute_week": 28},
+        ]
+    )
+
+    pred_df, report = score_disputes(unlabeled_raw, predictor)
+
+    assert len(pred_df) == len(unlabeled_raw) == 6
+    assert pred_df["p_won"].between(0.0, 1.0, inclusive="neither").all()
+    assert np.isfinite(pred_df["p_won"]).all()
+
+    assert pred_df.loc[2, "decision"] == 0
+    assert pred_df.loc[2, "decision_reason"] == "skip_amount_le_30"
+    assert pred_df.loc[3, "decision"] == 0
+    assert pred_df.loc[3, "decision_reason"] == "skip_amount_le_30"
+    assert pred_df.loc[4, "decision"] == 0
+    assert pred_df.loc[4, "decision_reason"] == "skip_unrecoverable_amount"
+    assert pred_df.loc[5, "amount_usd_clean"] == pytest.approx(80.0)
+
+    assert "realized_evaluation" not in report
+    assert not re.search(r"\bD\d{5}\b", json.dumps(report))
+
+
+@pytest.mark.skipif(not DATASET_PATH.exists(), reason="dataset.csv not present locally")
+def test_inference_matches_frozen_test_score() -> None:
+    """Verify unlabeled scoring of frozen test rows reproduces exact $9,710.40 score."""
+    raw_df = pd.read_csv(DATASET_PATH)
+    _, _, test_df, _, _ = load_and_prepare_splits(DATASET_PATH)
+
+    raw_dedup = raw_df.drop_duplicates()
+    week_num = pd.to_numeric(raw_dedup["dispute_week"], errors="coerce")
+    raw_test_unlabeled = (
+        raw_dedup.loc[week_num.between(22, 25)]
+        .drop(columns=["won"])
+        .reset_index(drop=True)
+    )
+
+    predictor_std = fit_predictor(DATASET_PATH, full_history=False)
+    pred_df, report = score_disputes(raw_test_unlabeled, predictor_std)
+
+    assert len(pred_df) == len(test_df) == 1687
+    assert (pred_df["dispute_id"].to_numpy() == test_df["dispute_id"].to_numpy()).all()
+    assert "realized_evaluation" not in report
+
+    y_true = test_df["won"].to_numpy(dtype=np.int64)
+    amt_true = test_df["amount_usd"].to_numpy(dtype=np.float64)
+    pol = evaluate_policy(y_true, amt_true, pred_df["decision"].to_numpy(dtype=np.int64))
+    assert pol["net_score"] == pytest.approx(9710.40, abs=1e-4)
+
+    predictor_full = fit_predictor(DATASET_PATH, full_history=True)
+    assert predictor_full.train_rows == 8929
+    assert predictor_full.cal_rows == 1687
+    pred_full_df, _ = score_disputes(raw_test_unlabeled.iloc[:10], predictor_full)
+    assert pred_full_df["p_won"].between(0.0, 1.0, inclusive="neither").all()

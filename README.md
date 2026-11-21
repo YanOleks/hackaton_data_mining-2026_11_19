@@ -19,7 +19,8 @@ ML-пайплайн для оптимізації рішень щодо оска
 │   ├── metrics.py          # ML-метрики та бізнес-Score
 │   ├── models.py           # Навчання та калібрування моделей
 │   ├── decision_policy.py  # Оптимізація порогу прийняття рішень
-│   └── pipeline.py         # End-to-end запуск пайплайну
+│   ├── pipeline.py         # End-to-end запуск пайплайну
+│   └── predict.py          # Прогнозування та бізнес-звіт на нових спорах без won
 ├── notebooks/
 │   ├── 01_eda_and_data_quality.ipynb
 │   ├── 02_modeling_and_calibration.ipynb
@@ -63,4 +64,9 @@ pip install -r requirements.txt
 python -m src.pipeline
 pytest -v
 ```
-4. Ноутбуки покрокового аналізу розташовані в `notebooks/` (`01` — EDA та очищення даних, `02` — ознаки, моделі, калібрування та SHAP, `03` — фінальний бізнес-звіт і 6 графіків в `artifacts/figures/`).
+4. Прогнати нові спори без колонки `won` (опційно `--full-history` для майбутніх тижнів `26+`):
+```bash
+python -m src.predict --input new_disputes.csv --output predictions.csv
+python -m src.predict --input new_disputes.csv --output predictions.csv --full-history
+```
+5. Ноутбуки покрокового аналізу розташовані в `notebooks/` (`01` — EDA та очищення даних, `02` — ознаки, моделі, калібрування та SHAP, `03` — фінальний бізнес-звіт і 6 графіків в `artifacts/figures/`).

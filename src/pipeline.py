@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import json
 from pathlib import Path
 from typing import Any
@@ -273,8 +274,60 @@ def run_pipeline(
     }
 
 
-def main() -> int:
-    res = run_pipeline(save_summary=True)
+def main(argv: list[str] | None = None) -> int:
+    """Run full training/evaluation pipeline or score a new CSV when --predict is set."""
+    parser = argparse.ArgumentParser(
+        description="Run end-to-end representment pipeline or score a new dispute CSV."
+    )
+    parser.add_argument(
+        "--predict",
+        type=Path,
+        default=None,
+        help="Optional input CSV path to score new labeled or unlabeled disputes.",
+    )
+    parser.add_argument(
+        "--output",
+        type=Path,
+        default=Path("predictions.csv"),
+        help="Output CSV path used with --predict.",
+    )
+    parser.add_argument(
+        "--dataset",
+        type=Path,
+        default=DATASET_PATH,
+        help="Dataset CSV path used to train or evaluate the pipeline.",
+    )
+    parser.add_argument(
+        "--full-history",
+        action="store_true",
+        help="Fit on weeks 0..21 and calibrate on 22..25 when scoring with --predict.",
+    )
+    parser.add_argument(
+        "--summary-json",
+        type=Path,
+        default=None,
+        help="Optional aggregated summary JSON output path when running --predict.",
+    )
+    args = parser.parse_args(argv)
+
+    if args.predict is not None:
+        from src.predict import main as predict_main
+
+        predict_argv = [
+            "--input",
+            str(args.predict),
+            "--output",
+            str(args.output),
+            "--dataset",
+            str(args.dataset),
+        ]
+        if args.full_history:
+            predict_argv.append("--full-history")
+        if args.summary_json is not None:
+            predict_argv.extend(["--summary-json", str(args.summary_json)])
+        return predict_main(predict_argv)
+
+    res = run_pipeline(dataset_path=args.dataset, save_summary=True)
     sj = res["summary_json"]
     print(
         f"Model: {sj['selected_model']} + {sj['calibrator']['method']} "

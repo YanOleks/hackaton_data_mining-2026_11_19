@@ -112,18 +112,46 @@ def _repair_amounts(
     return out, stats
 
 
-def clean_raw_dataset(df: pd.DataFrame) -> tuple[pd.DataFrame, dict[str, Any]]:
+def clean_raw_dataset(
+    df: pd.DataFrame, is_inference: bool = False
+) -> tuple[pd.DataFrame, dict[str, Any]]:
     """Deduplicate, normalize dirty tokens/categories, filter bad weeks, and repair amounts."""
     out = df.copy()
     raw_rows = int(len(out))
 
-    out = out.drop_duplicates().copy()
-    exact_duplicates_dropped = raw_rows - int(len(out))
+    if is_inference:
+        if ID_COL not in out.columns:
+            out[ID_COL] = [f"ROW_{idx + 1:05d}" for idx in range(raw_rows)]
+        exact_duplicates_detected = int(out.duplicated().sum())
+        dedup_view = out.drop_duplicates()
+        conflicting_id_duplicates_detected = int(dedup_view[ID_COL].duplicated().sum())
+        exact_duplicates_dropped = 0
+        conflicting_id_duplicates = 0
+        dedup_rows = raw_rows
+        for col in (
+            "merchant_id",
+            "psp",
+            "payment_method",
+            "card_brand",
+            "reason_category",
+            "reason_code",
+            "currency",
+            "dispute_weekday",
+            "amount",
+            "amount_usd",
+        ):
+            if col not in out.columns:
+                out[col] = np.nan
+    else:
+        out = out.drop_duplicates().copy()
+        exact_duplicates_dropped = raw_rows - int(len(out))
 
-    conflicting_id_duplicates = int(out[ID_COL].duplicated().sum())
-    if conflicting_id_duplicates > 0:
-        out = out.drop_duplicates(subset=[ID_COL], keep="first").copy()
-    dedup_rows = int(len(out))
+        conflicting_id_duplicates = int(out[ID_COL].duplicated().sum())
+        if conflicting_id_duplicates > 0:
+            out = out.drop_duplicates(subset=[ID_COL], keep="first").copy()
+        dedup_rows = int(len(out))
+        exact_duplicates_detected = exact_duplicates_dropped
+        conflicting_id_duplicates_detected = conflicting_id_duplicates
 
     string_cols = [
         "merchant_id",
@@ -182,18 +210,53 @@ def clean_raw_dataset(df: pd.DataFrame) -> tuple[pd.DataFrame, dict[str, Any]]:
     out["dispute_weekday"] = weekday
     out["is_weekday_missing"] = weekday.isna().astype("int8")
 
-    week = pd.to_numeric(out[TIME_COL], errors="coerce")
-    bad_week_mask = week.isna() | (week < VALID_WEEK_MIN) | (week > VALID_WEEK_MAX)
-    invalid_week_rows = int(bad_week_mask.sum())
-    invalid_week_breakdown = {
-        ("NaN" if pd.isna(k) else str(int(k))): int(v)
-        for k, v in week[bad_week_mask].value_counts(dropna=False).items()
-    }
-    out = out.loc[~bad_week_mask].copy()
-    out[TIME_COL] = week.loc[~bad_week_mask].astype("int64")
+    dispute_week_missing_col = TIME_COL not in out.columns
+    if is_inference:
+        invalid_week_rows = 0
+        if not dispute_week_missing_col:
+            week = pd.to_numeric(out[TIME_COL], errors="coerce")
+            bad_week_mask = week.isna() | (week < VALID_WEEK_MIN) | (week > VALID_WEEK_MAX)
+            out_of_range_week_rows = int(bad_week_mask.sum())
+            invalid_week_breakdown = {
+                ("NaN" if pd.isna(k) else str(int(k))): int(v)
+                for k, v in week[bad_week_mask].value_counts(dropna=False).items()
+            }
+            out[TIME_COL] = week.astype("float64")
+        else:
+            out_of_range_week_rows = raw_rows
+            invalid_week_breakdown = {}
+    else:
+        week = pd.to_numeric(out[TIME_COL], errors="coerce")
+        bad_week_mask = week.isna() | (week < VALID_WEEK_MIN) | (week > VALID_WEEK_MAX)
+        invalid_week_rows = int(bad_week_mask.sum())
+        out_of_range_week_rows = invalid_week_rows
+        invalid_week_breakdown = {
+            ("NaN" if pd.isna(k) else str(int(k))): int(v)
+            for k, v in week[bad_week_mask].value_counts(dropna=False).items()
+        }
+        out = out.loc[~bad_week_mask].copy()
+        out[TIME_COL] = week.loc[~bad_week_mask].astype("int64")
 
     out, amount_repair_stats = _repair_amounts(out)
-    out[TARGET_COL] = pd.to_numeric(out[TARGET_COL], errors="raise").astype("int64")
+
+    has_valid_target = False
+    if is_inference:
+        if TARGET_COL in out.columns:
+            parsed_target = pd.to_numeric(out[TARGET_COL], errors="coerce")
+            valid_binary = (
+                len(parsed_target) > 0
+                and parsed_target.notna().all()
+                and set(parsed_target.astype("int64").unique()).issubset({0, 1})
+            )
+            if valid_binary:
+                out[TARGET_COL] = parsed_target.astype("int64")
+                has_valid_target = True
+            else:
+                out[TARGET_COL] = parsed_target.astype("float64")
+    else:
+        out[TARGET_COL] = pd.to_numeric(out[TARGET_COL], errors="raise").astype("int64")
+        has_valid_target = True
+
     out = out.reset_index(drop=True)
 
     audit_report: dict[str, Any] = {
@@ -211,6 +274,12 @@ def clean_raw_dataset(df: pd.DataFrame) -> tuple[pd.DataFrame, dict[str, Any]]:
         "post_clean_missing_amount_usd": int(out["amount_usd"].isna().sum()),
         "currency_other_rows": int(out["is_currency_other"].sum()),
     }
+    if is_inference:
+        audit_report["exact_duplicates_detected"] = exact_duplicates_detected
+        audit_report["conflicting_id_duplicates_detected"] = conflicting_id_duplicates_detected
+        audit_report["out_of_training_week_rows"] = out_of_range_week_rows
+        audit_report["dispute_week_column_missing"] = dispute_week_missing_col
+        audit_report["has_valid_target"] = has_valid_target
     return out, audit_report
 
 
